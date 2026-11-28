@@ -7,6 +7,12 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: "Simuler un echec du health check (pour tester le rollback)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,7 +65,7 @@ jobs:
 
   deploy:
     needs: build-and-test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -67,4 +73,87 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Wait before health check
+        run: sleep 20
+
+      - name: Health check
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" ${{ steps.deployment.outputs.page_url }})
+          echo "HTTP STATUS: $STATUS"
+          if [ "${{ inputs.simulate_failure }}" = "true" ]; then
+            echo "Echec simule du health check"
+            exit 1
+          fi
+          if [ "$STATUS" != "200" ]; then
+            echo "Health check failed"
+            exit 1
+          fi
+
+  rollback:
+    needs: deploy
+    if: failure()
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.redeploy.outputs.page_url }}
+    steps:
+      - name: Check if stable tag exists
+        id: check_stable
+        run: |
+          if git ls-remote --tags https://github.com/${{ github.repository }} stable | grep -q stable; then
+            echo "stable_exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "stable_exists=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Stop if no stable version
+        if: steps.check_stable.outputs.stable_exists == 'false'
+        run: |
+          echo "No stable version found. Cannot rollback."
+          exit 0
+
+      - name: Checkout stable version
+        if: steps.check_stable.outputs.stable_exists == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: stable
+
+      - name: Setup Node.js
+        if: steps.check_stable.outputs.stable_exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.check_stable.outputs.stable_exists == 'true'
+        run: npm ci
+
+      - name: Add environment variables
+        if: steps.check_stable.outputs.stable_exists == 'true'
+        run: |
+          mkdir -p src/environments
+          cat <<EOF > src/environments/environment.prod.ts
+          export const environment = {
+            production: true,
+            supabaseUrl: '${{ vars.VITE_SUPABASE_URL }}',
+            supabaseAnonKey: '${{ vars.VITE_SUPABASE_ANON_KEY }}'
+          };
+          EOF
+
+      - name: Rebuild stable version
+        if: steps.check_stable.outputs.stable_exists == 'true'
+        run: npm run build -- --base-href="/${{ github.event.repository.name }}/" --configuration production
+
+      - name: Upload rollback artifact
+        if: steps.check_stable.outputs.stable_exists == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/demo/browser
+
+      - name: Redeploy stable version
+        id: redeploy
+        if: steps.check_stable.outputs.stable_exists == 'true'
         uses: actions/deploy-pages@v4
