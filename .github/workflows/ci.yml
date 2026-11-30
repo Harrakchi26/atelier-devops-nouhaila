@@ -52,11 +52,27 @@ jobs:
       - name: Run unit tests
         run: npx ng test --watch=false --browsers=ChromeHeadless
 
-      - name: Build Angular
-        run: npm run build -- --base-href="/${{ github.event.repository.name }}/" --configuration production
+      - name: Build Docker image
+        run: docker build --build-arg BASE_HREF="/${{ github.event.repository.name }}/" -t angular-app .
+
+      - name: Smoke test container
+        run: |
+          docker run -d --name smoke -p 8080:80 angular-app
+          sleep 3
+          curl -sf http://localhost:8080/ > /dev/null
+          docker rm -f smoke
+
+      - name: Create container
+        run: docker create --name temp angular-app
+
+      - name: Copy dist folder
+        run: |
+          mkdir -p dist/demo
+          docker cp temp:/usr/share/nginx/html ./dist/demo/browser
+          docker rm temp
 
       - name: Debug dist folder
-        run: ls -la dist
+        run: ls -la dist/demo/browser
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
